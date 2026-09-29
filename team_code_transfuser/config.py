@@ -182,6 +182,7 @@ class GlobalConfig:
     attn_pdrop = 0.1
     gpt_linear_layer_init_mean = 0.0 # Mean of the normal distribution with which the linear layers in the GPT are initialized
     gpt_linear_layer_init_std  = 0.02 # Std  of the normal distribution with which the linear layers in the GPT are initialized
+    gpt_snn_linear_layer_init_std = 0.2 # Std of the init for the linears inside the spiking transformer blocks (0.02 leaves the neurons silent)
     gpt_layer_norm_init_weight = 1.0 # Initial weight of the layer norms in the gpt.
 
     # Controller

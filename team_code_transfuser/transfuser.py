@@ -3,6 +3,9 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 import timm
+import torch as th
+import snntorch
+import snntorch as snn
 
 class TransfuserBackbone(nn.Module):
     """
@@ -320,6 +323,11 @@ class GPT(nn.Module):
 
         self.block_size = self.seq_len
         self.apply(self._init_weights)
+        # Spiking linears need larger weights than 0.02 or the neurons never reach threshold.
+        snn_std = getattr(config, 'gpt_snn_linear_layer_init_std', 0.2)
+        for m in self.blocks.modules():
+            if isinstance(m, nn.Linear):
+                m.weight.data.normal_(mean=self.config.gpt_linear_layer_init_mean, std=snn_std)
 
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
@@ -355,7 +363,11 @@ class GPT(nn.Module):
             x = self.drop(self.pos_emb + token_embeddings + velocity_embeddings.unsqueeze(1)) #(B, an * T, C)
         else:
             x = self.drop(self.pos_emb + token_embeddings)
-        x = self.blocks(x) # (B, an * T, C)
+
+        x_ = x.unsqueeze(0).repeat(4, 1, 1, 1)  # (T=4, B, L, C)
+        x_ = self.blocks(x_) # (B, an * T, C)
+        x = x_.mean(0)
+
         x = self.ln_f(x) # (B, an * T, C)
 
         x = x.view(bz, self.seq_len*self.img_vert_anchors*self.img_horz_anchors + self.seq_len*self.lidar_vert_anchors*self.lidar_horz_anchors, self.n_embd)
@@ -488,62 +500,224 @@ class LidarEncoder(nn.Module):
         del _tmp
 
 
-class SelfAttention(nn.Module):
-    """
-    A vanilla multi-head masked self-attention layer with a projection at the end.
-    """
+# class SelfAttention(nn.Module):
+#     """
+#     A vanilla multi-head masked self-attention layer with a projection at the end.
+#     """
 
-    def __init__(self, n_embd, n_head, attn_pdrop, resid_pdrop):
+#     def __init__(self, n_embd, n_head, attn_pdrop, resid_pdrop):
+#         super().__init__()
+#         assert n_embd % n_head == 0
+#         # key, query, value projections for all heads
+#         self.key = nn.Linear(n_embd, n_embd)
+#         self.query = nn.Linear(n_embd, n_embd)
+#         self.value = nn.Linear(n_embd, n_embd)
+#         # regularization
+#         self.attn_drop = nn.Dropout(attn_pdrop)
+#         self.resid_drop = nn.Dropout(resid_pdrop)
+#         # output projection
+#         self.proj = nn.Linear(n_embd, n_embd)
+#         self.n_head = n_head
+
+#     def forward(self, x):
+#         B, T, C = x.size()
+
+#         # calculate query, key, values for all heads in batch and move head forward to be the batch dim
+#         k = self.key(x).view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+#         q = self.query(x).view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+#         v = self.value(x).view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+
+#         # self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
+#         att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+#         att = F.softmax(att, dim=-1)
+#         att = self.attn_drop(att)
+#         y = att @ v # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
+#         y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
+
+#         # output projection
+#         y = self.resid_drop(self.proj(y))
+#         return y
+
+
+# class Block(nn.Module):
+#     """ an unassuming Transformer block """
+
+#     def __init__(self, n_embd, n_head, block_exp, attn_pdrop, resid_pdrop):
+#         super().__init__()
+#         self.ln1 = nn.LayerNorm(n_embd)
+#         self.ln2 = nn.LayerNorm(n_embd)
+#         self.attn = SelfAttention(n_embd, n_head, attn_pdrop, resid_pdrop)
+#         self.mlp = nn.Sequential(
+#             nn.Linear(n_embd, block_exp * n_embd),
+#             nn.ReLU(True), # changed from GELU
+#             nn.Linear(block_exp * n_embd, n_embd),
+#             nn.Dropout(resid_pdrop),
+#         )
+
+#     def forward(self, x):
+#         x = x + self.attn(self.ln1(x))
+#         x = x + self.mlp(self.ln2(x))
+
+#         return x
+
+
+
+
+
+######################################################################
+
+class PseudoSpikeRect(th.autograd.Function):
+    """ Pseudo-gradient function for spike - Derivative of Rect Function """
+    @staticmethod
+    def forward(ctx, input_, x):
+        ctx.save_for_backward(input_,)
+        out = (x >= 0).float() * (input_ > 0).float() - (x < 0).float() * (input_ < 0).float()
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (input_,) = ctx.saved_tensors
+        grad_input = grad_output.clone()
+        grad = (
+                2
+                / 2
+                / (1 + (th.pi / 2 * 2 * input_).pow(2))
+                * grad_input
+        )
+        return grad, None
+
+
+def atan():
+    """ArcTan surrogate gradient enclosed with a parameterized slope."""
+    def inner(x, x_):
+        return PseudoSpikeRect.apply(x, x_)
+    return inner
+
+
+# define a neuron (stateless: membrane potential is passed in/out explicitly)
+class IF(nn.Module):
+    def __init__(self, beta, vth):
+        super(IF, self).__init__()
+        self.vth = vth
+        self.vthp = vth
+        self.vthn = vth
+        self.register_buffer("beta", th.tensor(float(beta)))   # buffer so .to(device) moves it
+        self.pseudo_spike = atan()
+
+    def _spike(self, vmem):
+        mem_shift = (vmem >= 0) * (vmem - self.vthp) + (vmem < 0) * (vmem + self.vthn)
+        return self.pseudo_spike(mem_shift, th.sign(vmem))
+
+    def forward(self, input_, vmem=None):
+        if vmem is None or vmem.shape != input_.shape:
+            vmem = th.zeros_like(input_)
+        reset = self._spike(vmem).detach()
+        new_vmem = (self.beta.clamp(0, 1) * vmem + input_
+                    - (reset >= 0).float() * reset * self.vthp
+                    - (reset < 0).float() * reset * self.vthn)
+        return self._spike(new_vmem), new_vmem
+
+
+
+class TTSA(nn.Module):
+    def __init__(self, n_embd, n_head, num_steps = 4, attn_drop=0.0, proj_drop=0.0):
         super().__init__()
-        assert n_embd % n_head == 0
-        # key, query, value projections for all heads
-        self.key = nn.Linear(n_embd, n_embd)
-        self.query = nn.Linear(n_embd, n_embd)
-        self.value = nn.Linear(n_embd, n_embd)
-        # regularization
-        self.attn_drop = nn.Dropout(attn_pdrop)
-        self.resid_drop = nn.Dropout(resid_pdrop)
-        # output projection
-        self.proj = nn.Linear(n_embd, n_embd)
+        assert n_embd % n_head == 0, f"dim {n_embd} should be divided by num_heads {n_head}."
+        self.n_embd = n_embd
         self.n_head = n_head
+        self.numsteps = num_steps
+        self.q_conv = nn.Linear(self.n_embd, self.n_embd)
+        self.k_conv = nn.Linear(self.n_embd, self.n_embd)
+        self.v_conv = nn.Linear(self.n_embd, self.n_embd)
+        self.q_lif = IF(0.6, 1)
+        self.q_lif1 = IF(0.6, 1)
+        self.k_lif = IF(0.6, 1)
+        self.blif = snntorch.Leaky(.6,1)
+        self.attn_lif = snntorch.Leaky(.6,1)
+        self.attn_drop = nn.Dropout(attn_drop)
+        self.proj = nn.Linear(self.n_embd, self.n_embd)
+        self.proj_drop = nn.Dropout(proj_drop)
+
+    def _heads(self, t):
+        B, L, D = t.shape
+        return t.reshape(B, L, self.n_head, D // self.n_head).permute(0, 2, 1, 3).contiguous()
 
     def forward(self, x):
-        B, T, C = x.size()
+        # x: (T, B, L, D). All membrane states start at zero for every forward call.
+        memq = memq1 = memk = mem_bin = mematt = None
+        att_spk_out = []
+        for step in range(self.numsteps):
+            q_1, memq1 = self.q_lif1(x[step], memq1)
+            q_conv_out, memq = self.q_lif(self.q_conv(q_1), memq)
+            k_conv_out, memk = self.k_lif(self.k_conv(q_1), memk)
+            Q = self._heads(q_conv_out)
+            K = self._heads(k_conv_out)
+            V = self._heads(self.v_conv(q_1))
+            att = (Q @ K.transpose(-2, -1)) * (1.0 / math.sqrt(K.size(-1)))
+            if mem_bin is None:
+                mem_bin = th.zeros_like(att)
+            spk_att, mem_bin = self.blif(att, mem_bin)
+            att_ = self.attn_drop(spk_att) @ V
+            B, H, L, Dh = att_.shape
+            cur_x = att_.permute(0, 2, 1, 3).reshape(B, L, H * Dh)
+            if mematt is None:
+                mematt = th.zeros_like(cur_x)
+            spk_att_, mematt = self.attn_lif(cur_x, mematt)
+            att_spk_out.append(self.proj_drop(self.proj(spk_att_)))
+        return torch.stack(att_spk_out, dim=0)
 
-        # calculate query, key, values for all heads in batch and move head forward to be the batch dim
-        k = self.key(x).view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        q = self.query(x).view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
-        v = self.value(x).view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
 
-        # self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
-        att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
-        att = F.softmax(att, dim=-1)
-        att = self.attn_drop(att)
-        y = att @ v # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
-        y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
 
-        # output projection
-        y = self.resid_drop(self.proj(y))
-        return y
+
+
+
+class MLP(nn.Module):
+    def __init__(self, n_embd, block_exp, num_time_steps=4):
+        super().__init__()
+        in_features = n_embd
+        hidden_features = n_embd * block_exp
+        out_features = n_embd
+        self.fc1_linear = nn.Linear(in_features, hidden_features)
+        self.num_time_steps = num_time_steps
+        self.fc_lif = snn.Leaky(.6,1)
+        self.fc1_lif = snn.Leaky(.6,1)
+        self.fc2_linear = nn.Linear(hidden_features, out_features)
+        self.fc2_lif = snn.Leaky(.6,1)
+        self.c_hidden = hidden_features
+        self.c_output = out_features
+
+    def forward(self, x):
+        memx = mem1 = mem2 = None
+        out = []
+        for step in range(self.num_time_steps):
+            if memx is None:
+                memx = th.zeros_like(x[step])
+            spkx, memx = self.fc_lif(x[step], memx)
+            x1 = self.fc1_linear(spkx)
+            if mem1 is None:
+                mem1 = th.zeros_like(x1)
+            spk1, mem1 = self.fc1_lif(x1, mem1)
+            x3 = self.fc2_linear(spk1)
+            if mem2 is None:
+                mem2 = th.zeros_like(x3)
+            spk2, mem2 = self.fc2_lif(x3, mem2)
+            out.append(spk2)
+        return torch.stack(out, dim=0)
+
 
 
 class Block(nn.Module):
-    """ an unassuming Transformer block """
-
     def __init__(self, n_embd, n_head, block_exp, attn_pdrop, resid_pdrop):
         super().__init__()
-        self.ln1 = nn.LayerNorm(n_embd)
-        self.ln2 = nn.LayerNorm(n_embd)
-        self.attn = SelfAttention(n_embd, n_head, attn_pdrop, resid_pdrop)
-        self.mlp = nn.Sequential(
-            nn.Linear(n_embd, block_exp * n_embd),
-            nn.ReLU(True), # changed from GELU
-            nn.Linear(block_exp * n_embd, n_embd),
-            nn.Dropout(resid_pdrop),
-        )
+        self.norm1 = nn.LayerNorm(n_embd)
+        self.attn = TTSA(n_embd, n_head, attn_drop=attn_pdrop, proj_drop=resid_pdrop)
+        self.norm2 = nn.LayerNorm(n_embd)
+        self.mlp = MLP(n_embd, block_exp, num_time_steps=4)
 
     def forward(self, x):
-        x = x + self.attn(self.ln1(x))
-        x = x + self.mlp(self.ln2(x))
-
+        
+        x = x + self.attn(self.norm1(x))
+        x = x + self.mlp(self.norm2(x))
         return x
+
+
