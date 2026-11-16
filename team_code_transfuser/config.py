@@ -207,7 +207,7 @@ class GlobalConfig:
     def __init__(self, root_dir='', setting='all', **kwargs):
         self.root_dir = root_dir
         if (setting == 'all'): # All towns used for training no validation data
-            self.train_towns = os.listdir(self.root_dir)
+            self.train_towns = [town for town in os.listdir(self.root_dir) if os.path.isdir(os.path.join(self.root_dir, town))]
             self.val_towns = [self.train_towns[0]]
             self.train_data, self.val_data = [], []
             for town in self.train_towns:
@@ -223,7 +223,7 @@ class GlobalConfig:
 
         elif (setting == '02_05_withheld'): #Town02 and 05 withheld during training
             print("Skip Town02 and Town05")
-            self.train_towns = os.listdir(self.root_dir) #Scenario Folders
+            self.train_towns = [town for town in os.listdir(self.root_dir) if os.path.isdir(os.path.join(self.root_dir, town))] #Scenario Folders
             self.val_towns = self.train_towns # Town 02 and 05 get selected automatically below
             self.train_data, self.val_data = [], []
             for town in self.train_towns:

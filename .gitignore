@@ -162,3 +162,14 @@ cython_debug/
 results/
 model_ckpt/
 data/
+# SpikeFuser: simulator, checkpoints and run outputs (not part of the repository)
+carla/
+logs/
+eval_configs/
+team_code_transfuser/log/
+*.pth
+*.pt
+# unpublished drafts and internal notes
+paper/
+paper_bitshift/
+reports/

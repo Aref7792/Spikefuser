@@ -73,6 +73,11 @@ class HybridAgent(autonomous_agent.AutonomousAgent):
         else:
             self.backbone = 'transFuser'  # Options 'geometric_fusion', 'transFuser', 'late_fusion', 'latentTF'
 
+        if ('transfuser_module' in self.args): # e.g. transfuser_fullsnn, the module the model was trained with
+            self.config.transfuser_module = self.args['transfuser_module']
+        if ('snn_topdown_upsample' in self.args): # upsampling of the spiking BEV top down path (transfuser_fullsnn)
+            self.config.snn_topdown_upsample = self.args['snn_topdown_upsample']
+
         self.gps_buffer = deque(maxlen=self.config.gps_buffer_max_len) # Stores the last x updated gps signals.
         self.ego_model = EgoModel(dt=self.config.carla_frame_rate) # Bicycle model used for de-noising the GPS
 

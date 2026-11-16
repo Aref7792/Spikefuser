@@ -4,6 +4,7 @@ import cv2
 
 from utils import *
 from transfuser import TransfuserBackbone, SegDecoder, DepthDecoder
+import importlib
 from geometric_fusion import GeometricFusionBackbone
 from late_fusion import LateFusionBackbone
 from latentTF import latentTFBackbone
@@ -560,9 +561,11 @@ class LidarCenterNet(nn.Module):
 
         self.backbone = backbone
 
+        # Module that provides TransfuserBackbone, SegDecoder and DepthDecoder (e.g. transfuser_fullsnn). Default: transfuser.py
+        tf_module = importlib.import_module(getattr(config, 'transfuser_module', 'transfuser'))
 
         if(backbone == 'transFuser'):
-            self._model = TransfuserBackbone(config, image_architecture, lidar_architecture, use_velocity=use_velocity).to(self.device)
+            self._model = tf_module.TransfuserBackbone(config, image_architecture, lidar_architecture, use_velocity=use_velocity).to(self.device)
         elif(backbone == 'late_fusion'):
             self._model = LateFusionBackbone(config, image_architecture, lidar_architecture, use_velocity=use_velocity).to(self.device)
         elif(backbone == 'geometric_fusion'):
@@ -573,8 +576,8 @@ class LidarCenterNet(nn.Module):
             raise("The chosen vision backbone does not exist. The options are: transFuser, late_fusion, geometric_fusion, latentTF")
 
         if config.multitask:
-            self.seg_decoder   = SegDecoder(self.config,   self.config.perception_output_features).to(self.device)
-            self.depth_decoder = DepthDecoder(self.config, self.config.perception_output_features).to(self.device)
+            self.seg_decoder   = tf_module.SegDecoder(self.config,   self.config.perception_output_features).to(self.device)
+            self.depth_decoder = tf_module.DepthDecoder(self.config, self.config.perception_output_features).to(self.device)
 
         channel = config.channel
 
@@ -586,6 +589,8 @@ class LidarCenterNet(nn.Module):
 
         # prediction heads
         self.head = LidarCenterNetHead(channel, channel, 1, train_cfg=config).to(self.device)
+        if hasattr(tf_module, 'make_spiking_heads'): # spiking BEV decoder and CenterNet heads (transfuser_fullsnn)
+            tf_module.make_spiking_heads(self)
         self.i = 0
 
         # waypoints prediction
@@ -609,6 +614,11 @@ class LidarCenterNet(nn.Module):
         self.speed_controller = PIDController(K_P=config.speed_KP, K_I=config.speed_KI, K_D=config.speed_KD, n=config.speed_n)
 
     def forward_gru(self, z, target_point):
+        # The waypoint GRU always runs in float32: PyTorch has no bfloat16 CUDA kernel for GRUCell (mixed precision).
+        with torch.autocast(device_type=z.device.type, enabled=False):
+            return self._forward_gru(z.float(), target_point.float())
+
+    def _forward_gru(self, z, target_point):
         z = self.join(z)
     
         output_wp = list()
