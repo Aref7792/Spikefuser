@@ -6,26 +6,71 @@
 - **Base-2 attention without softmax.** Ternary spiking queries and keys give integer scores, and the attention weights are powers of two of
   these scores: no exponentials, no divisions, no layer normalization. The *exact* variant shifts the integer scores right by
   `k` bits (`2^k ≈ sqrt(d)`) before a power-of-two (Shiftmax) normalization, so every weight is an exact power of two and `A·V` is shift-and-add.
-- **Adaptive ticks without retraining.** An exit head reads the frozen network after 2 of 4 ticks. A geometric *path-tube + decision-margin*
+- **Adaptive ticks without retraining the backbone.** A separately trained exit head reads the frozen network after 2 of 4 ticks. A geometric *path-tube + decision-margin*
   rule decides per frame whether to run the remaining ticks.
 
-<p align="center"><img src="figures/spikefuser_teaser.png" width="460"></p>
+<p align="center"><img src="figures/results_energy_ds.png" width="640"></p>
 
 > This repository accompanies a paper under review. Please do not distribute.
 
 ## Results (Longest6, CARLA 0.9.10.1)
 
-Mean ± std over three CARLA traffic seeds. Energy is the estimated compute energy per frame of the driving path
-(45 nm, E<sub>MAC</sub> = 4.6 pJ, E<sub>AC</sub> = 0.9 pJ).
+All rows: one trained checkpoint, all 36 Longest6 routes, mean ± std over three CARLA traffic seeds (108 route runs per row).
+Energy is the estimated compute energy per frame of the driving path (45 nm, E<sub>MAC</sub> = 4.6 pJ, E<sub>AC</sub> = 0.9 pJ);
+for adaptive ticks it includes the detections after the early exit, which the stop rule needs.
 
-| Method | Spiking | DS ↑ | RC ↑ | IS ↑ | Ticks | Energy (mJ) |
+| Method | Spiking | DS ↑ | RC ↑ | IS ↑ | Ticks / frame | Energy (mJ) |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|
-| TransFuser, released checkpoint, our pipeline | ✗ | 42.0 ± 4.4 | 81.2 ± 4.2 | 0.55 ± 0.07 | – | 157.8 |
-| **SpikeFuser** (T = 4) | ✓ | 44.8 ± 5.1 | 80.5 ± 5.6 | 0.56 ± 0.06 | 4.00 | **28.4** |
-| **SpikeFuser + adaptive ticks** | ✓ | 44.1 ± 2.7 | 83.3 ± 4.9 | 0.55 ± 0.03 | 2.76 | **20.6** |
+| TransFuser, released checkpoint, our pipeline | ✗ | 42.0 ± 4.4 | 81.2 ± 4.2 | 0.55 ± 0.07 | – | –¹ |
+| **SpikeFuser** (T = 4, fractional base-2 attention) | ✓ | 44.8 ± 5.1 | 80.5 ± 5.6 | 0.56 ± 0.06 | 4.00 | **28.4** |
+| **SpikeFuser + adaptive ticks** (exit after 2 of 4 ticks) | ✓ | 44.1 ± 2.7 | 83.3 ± 4.9 | 0.55 ± 0.03 | 2.76 | **20.6** |
+| SpikeFuser, exact bit-shift attention (T = 4) | ✓ | 44.5 ± 1.4 | 89.2 ± 5.0 | 0.51 ± 0.05 | 4.00 | 25.4² |
+| Spiking network trained with T = 2 | ✓ | 47.3 ± 6.1 | 90.0 ± 3.3 | 0.52 ± 0.08 | 2.00 | 14.8 |
+| Trained with T = 2 + adaptive ticks (exit after 1 of 2 ticks) | ✓ | 39.8 ± 6.5 | 91.4 ± 0.9 | 0.43 ± 0.07 | 1.39 | 10.7 |
 
-The values reported for TransFuser in its paper (single model 42.5 DS / 91.0 RC; ensemble of three 47.3 DS at 473 mJ) were obtained in a
-different evaluation environment. The released checkpoint, run through our pipeline, is listed above for a controlled comparison.
+¹ The released checkpoint (RegNetY encoders) was not profiled; the dense counterpart of our architecture (RegNetX encoders) needs 157.7 mJ,
+5.5× SpikeFuser and 7.6× SpikeFuser with adaptive ticks.
+² Counted on the fractional checkpoint with rounded exponents.
+
+The values reported for TransFuser in its paper (single model 42.5 DS / 91.0 RC; ensemble of three 47.3 DS) were obtained in a different
+evaluation environment; the released checkpoint, run through our pipeline, is the controlled comparison.
+
+**Paired differences** on the same (route, seed) runs, 95% confidence interval from a route-cluster bootstrap (routes resampled, the seeds of a
+route kept together):
+
+| Comparison | ΔDS | ΔRC |
+|---|:-:|:-:|
+| SpikeFuser − released TransFuser | +2.8 [−5.0, +10.7] | −0.7 [−8.5, +6.9] |
+| Adaptive ticks − fixed T = 4 | −0.7 [−8.3, +7.1] | +2.8 [−3.1, +8.8] |
+| Exact bit shifts − fractional attention (T = 4) | −0.3 [−6.7, +6.1] | **+8.7 [+2.8, +15.0]** |
+| Trained with T = 2 − fixed T = 4 | +2.4 [−4.6, +9.7] | **+9.5 [+3.5, +16.0]** |
+| T = 2 + adaptive ticks − trained with T = 2 | **−7.5 [−14.0, −0.8]** | +1.4 [−2.4, +5.2] |
+
+In short: SpikeFuser drives comparably to the released TransFuser at an estimated 5.5× lower compute energy; adaptive ticks save another 27%
+at a similar driving score; exact bit-shift attention drives as well as fractional attention; a network trained for two ticks drives
+similarly at about half the energy, so adaptive ticks are best suited to keeping an existing four-tick checkpoint. On the two-tick
+network, adaptive ticks (one or two ticks) save 28% but cost 7.5 DS.
+
+### Exact bit-shift attention
+
+Shiftmax normalization on the unscaled integer scores diverges in training (gradient norm up to 10<sup>13</sup>). Shifting the scores right by
+`k` bits (`2^k ≈ sqrt(d)`) and differentiating the power-of-two normalizer (gradient of a base-2 softmax) trains like the fractional model:
+
+<p align="center"><img src="figures/shiftmax_training.png" width="720"></p>
+
+### What the network sees and plans after fewer ticks
+
+Outputs of the four-tick network after 4, 2 and 1 ticks and of the two-tick network after 2 and 1 ticks on held-out frames: predicted BEV
+map (wrong pixels in red), detected boxes, planned waypoints and the controller's decision (✓/✗ against the expert), and below each panel the
+detection heatmap (log scale). Perception changes little between tick counts; the planned speed, which sets the brake decision, changes most.
+
+Frames chosen by a fixed rule (four-tick output brakes, one-tick exit does not, moving faster than 2 m/s):
+
+<p align="center"><img src="figures/tick_vis_rule.png" width="900"></p>
+
+Largest disagreements of the four-tick network's one-tick exit (daylight frames with visible road users; deliberately worst cases):
+
+<p align="center"><img src="figures/tick_vis_disagreements.png" width="900"></p>
 
 ## Repository structure
 
@@ -46,7 +91,7 @@ The spiking network and the evaluation tooling are added in `team_code_transfuse
 | `tools/spikefuser/cache_exit_features.py`, `train_exit_head.py` | Feature cache of the frozen network and exit-head training |
 | `tools/spikefuser/exit_sigma_from_cache.py` | Speed-error scale σ(v*) of the exit head; writes the `adaptive.json` of the stop rule |
 | `tools/spikefuser/run_closed_loop.sh` | One closed-loop evaluation: CARLA server + model server + leaderboard on one GPU |
-| `team_code_transfuser/transfuser_fullsnn_bitshift_t2.py` | Ablation: network trained with T = 2 ticks |
+| `team_code_transfuser/transfuser_fullsnn_bitshift_t2.py` | Network trained with T = 2 ticks (also with adaptive ticks: exit head after K = 1) |
 | `team_code_transfuser/train_two_exit_v4.py`, `train_anytime_v3.py` | Ablations: fine-tuning with a distilled 2-tick exit; every-exit training from scratch |
 | `team_code_transfuser/train_bitshift_int_finetune.py` | Ablation: fine-tuning with rounded (integer) exponents |
 | `team_code_transfuser/model_server_framelog.py` | Per-frame logs of the adaptive model (both plans, detections), used for the gate analysis |
@@ -89,6 +134,7 @@ CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=16 torchrun --nnodes=1 --nproc_per_node
 
 For **exact bit-shift attention** (Eq. 4), use `--transfuser_module transfuser_fullsnn_shiftmax_scaled`, keep the other arguments, and
 start the script as `train_gradlog.py` to log the gradient norm per step: `GRAD_LOG=../logs/<id>/grad_steps.txt GRAD_DIVERGE=1e4`.
+For the **network trained with T = 2**, use `--transfuser_module transfuser_fullsnn_bitshift_t2` with the same arguments.
 On 4+ GPUs on some machines, set `NCCL_NVLS_ENABLE=0`.
 
 To resume a run, add `--load_file ../logs/<id>/model_<N>.pth --start_epoch <N>` (the optimizer state is loaded from `optimizer_<N>.pth`).
@@ -105,6 +151,10 @@ python tools/spikefuser/exit_sigma_from_cache.py spikefuser 41 2 eval_configs/sp
 ```
 
 `adaptive.json` contains the rule: path tube `c0 = 4 m`, `t_r = 0.5 s`, decision margin `κ = 6`, and σ(v*) fitted on held-out routes.
+
+The same steps give adaptive ticks for the network trained with T = 2 (exit after one tick): use its run id and `K = 1`, e.g.
+`cache_exit_features.py spikefuser_t2 41 1 $s 4`, `train_exit_head.py spikefuser_t2 41 1` and
+`exit_sigma_from_cache.py spikefuser_t2 41 1 eval_configs/spikefuser_t2_tube/adaptive.json`; the model server reads `K` from `adaptive.json`.
 
 ## Closed-loop evaluation
 
